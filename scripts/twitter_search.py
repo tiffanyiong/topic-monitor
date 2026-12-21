@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-Twitter/X search for topic-monitor skill via TwitterAPI.io.
+Twitter/X search for topic-monitor skill via TwitterAPI.io or Sorsa.
+Set SORSA_API_KEY in the environment to use Sorsa instead of any saved or CLI key.
+Each search can incur a charge. The combined runner requests both Latest and Top.
 
 Usage:
     python3 twitter_search.py "openAI" [--max 10] [--type Top|Latest]
@@ -66,6 +68,8 @@ def prompt_for_key() -> str:
 
 
 def get_api_key(interactive: bool = True) -> str | None:
+    if os.environ.get("SORSA_API_KEY", "").strip():
+        return "sorsa"  # Enable the runner without passing a Sorsa secret as a legacy key.
     key = load_api_key()
     if key:
         return key
@@ -75,7 +79,7 @@ def get_api_key(interactive: bool = True) -> str | None:
 
 
 def search_tweets(keyword: str, max_results: int = 10, query_type: str = "Latest", api_key: str = None, days: int = 30) -> list[dict]:
-    """Search tweets via TwitterAPI.io advanced search endpoint."""
+    """Search tweets via the configured provider."""
     if not api_key:
         api_key = get_api_key(interactive=True)
     if not api_key:
@@ -90,14 +94,24 @@ def search_tweets(keyword: str, max_results: int = 10, query_type: str = "Latest
         "since_time": since_time,
     })
     url = f"{API_BASE}/twitter/tweet/advanced_search?{params}"
-    req = Request(url, headers={"X-API-Key": api_key})
+    sorsa = os.environ.get("SORSA_API_KEY", "").strip()
+    if sorsa:
+        payload = {"query": f"{keyword} lang:en since_time:{since_time}",
+                   "order": "popular" if query_type == "Top" else "latest"}
+        req = Request("https://api.sorsa.io/v3/search-tweets",
+                      data=json.dumps(payload).encode(),
+                      headers={"ApiKey": sorsa, "Content-Type": "application/json"})
+    else:
+        req = Request(url, headers={"X-API-Key": api_key})
 
     try:
         with urlopen(req, timeout=15, context=_SSL_CONTEXT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
-        if e.code == 401:
+        if sorsa:
+            print(f"[topic-monitor] Sorsa search failed (HTTP {e.code})", file=sys.stderr)
+        elif e.code == 401:
             print(
                 f"[topic-monitor] Twitter API key invalid (401). "
                 f"Delete {KEY_FILE} and re-run to enter a new key.",
@@ -117,6 +131,19 @@ def search_tweets(keyword: str, max_results: int = 10, query_type: str = "Latest
     # Hard-filter by date before scoring
     filtered = []
     for t in tweets_raw:
+        if sorsa:
+            from email.utils import parsedate_to_datetime
+            user = t.get("user") or {}
+            created_at = t.get("created_at")
+            t = {
+                "url": f"https://x.com/i/status/{t['id']}", "text": t.get("full_text", ""),
+                "createdAt": parsedate_to_datetime(created_at).isoformat() if created_at else "",
+                "author": {"userName": user.get("username", ""), "name": user.get("display_name", ""),
+                           "followers": user.get("followers_count") or 0, "isBlueVerified": user.get("verified", False)},
+                "likeCount": t.get("likes_count") or 0, "replyCount": t.get("reply_count") or 0,
+                "retweetCount": t.get("retweet_count") or 0, "viewCount": t.get("view_count") or 0,
+                "quoteCount": t.get("quote_count") or 0,
+            }
         created = t.get("createdAt", "")
         if created:
             try:
